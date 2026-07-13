@@ -595,6 +595,9 @@ async def build_and_serve(
 
     logger.info("Starting vLLM server on %s", listen_address)
 
+    from vllm.entrypoints.openai import trace_warmup
+    trace_warmup.maybe_start(args.port)
+
     return await serve_http(
         app,
         sock=sock,
