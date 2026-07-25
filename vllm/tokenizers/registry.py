@@ -255,6 +255,14 @@ def get_tokenizer(
             "slowdown. Consider using a fast tokenizer instead."
         )
 
+    # ai_race fork: redirect only `encode` to gigatoken when VLLM_USE_GIGATOKEN=1.
+    # Applied after construction (unlike the fastokens patch above, which must
+    # run before) because gigatoken wraps a tokenizer instance rather than
+    # swapping the global Rust backend.
+    from .gigatoken import maybe_accelerate_encode
+
+    tokenizer = maybe_accelerate_encode(tokenizer)
+
     return tokenizer  # type: ignore
 
 

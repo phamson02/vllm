@@ -3,6 +3,8 @@
 from collections.abc import Iterable
 from itertools import islice
 
+import os
+
 import torch
 import torch.nn as nn
 from transformers import Lfm2Config
@@ -259,6 +261,7 @@ class Lfm2ShortConvDecoderLayer(nn.Module):
             layer_idx=layer_idx,
             model_config=model_config,
             cache_config=cache_config,
+            quant_config=quant_config,
             prefix=f"{prefix}.conv",
         )
 
@@ -500,7 +503,8 @@ class Lfm2ForCausalLM(
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
-            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+            if not bool(int(os.getenv("VLLM_LFM2_UNTIE_LM_HEAD", "0"))):
+                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
         else:
             self.lm_head = PPMissingLayer()
 
@@ -531,8 +535,55 @@ class Lfm2ForCausalLM(
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # ai_race fork: VLLM_LFM2_UNTIE_LM_HEAD=1 gives lm_head its own copy of
+        # the embedding matrix instead of aliasing it.
+        #
+        # !! CURRENTLY A NO-OP -- DO NOT ENABLE. !!
+        # Untying was necessary but not sufficient. `OnlineQuantConfig.
+        # get_quant_method` (quantization/online/base.py:140) only handles
+        # `LinearBase` and `RoutedExperts`; `ParallelLMHead` subclasses
+        # `VocabParallelEmbedding`, so it returns None and the head falls back
+        # to `UnquantizedEmbeddingMethod`. Measured: teacher-forced logits are
+        # bit-identical with the flag on (100.00% top-1 agreement over 309
+        # positions, mean |dlogprob| 0.00000, KL 0.000000), i.e. the weights are
+        # still bf16. All this flag buys is +268 MB of duplicated bf16 weights.
+        #
+        # Making it real needs a ParallelLMHead branch in that dispatch plus a
+        # quant method that creates vocab-parallel weights and implements
+        # `apply` (the logits path calls `lm_head.quant_method.apply(...)` at
+        # logits_processor.py:96, so a proper method would be used correctly).
+        # Worth ~162 us/step, 8% of decode, ~+2 points on the slice -- against
+        # +-6.7 points of portal variance and no calibrated accuracy instrument.
+        #
+        # Why: `tie_weights` sets `lm_head.weight = embed_tokens.weight` AFTER
+        # quant_config has been handed to ParallelLMHead, so the head silently
+        # falls back to the unquantized embedding table. A decode profile showed
+        # that as one bf16 `gemvx` launch per step costing 325 us -- 16% of a
+        # 2.06 ms step -- reading 268 MB at ~92% of the memory roofline.
+        #
+        # Untying (rather than quantizing the shared tensor) keeps token
+        # embeddings exact in bf16 and confines the precision loss to the output
+        # projection. Cost is +134 MB of VRAM, irrelevant here: KV cache peaks
+        # at 1.4% of an 838k-token pool.
+        untie = bool(int(os.getenv("VLLM_LFM2_UNTIE_LM_HEAD", "0")))
+        tied = self.config.tie_word_embeddings
+
+        if untie and tied:
+            # Feed the embedding matrix to the loader a second time under the
+            # lm_head name, so it travels the normal weight-loading path and
+            # the quantization hooks apply to it.
+            def _duplicate_embedding(src):
+                for name, tensor in src:
+                    yield name, tensor
+                    if name.endswith("model.embed_tokens.weight") or name == (
+                        "model.embed_tokens.weight"
+                    ):
+                        yield "lm_head.weight", tensor
+
+            weights = _duplicate_embedding(weights)
+
         loader = AutoWeightsLoader(
             self,
-            skip_prefixes=(["lm_head."] if self.config.tie_word_embeddings else None),
+            skip_prefixes=(["lm_head."] if (tied and not untie) else None),
         )
         return loader.load_weights(weights)

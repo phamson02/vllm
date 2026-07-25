@@ -14,6 +14,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
@@ -41,6 +42,7 @@ class ShortConv(MambaBase, CustomOp):
         layer_idx: int,
         model_config: ModelConfig | None = None,
         cache_config: CacheConfig | None = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -50,6 +52,10 @@ class ShortConv(MambaBase, CustomOp):
         self.L_cache = config.conv_L_cache
         self.bias = config.conv_bias
 
+        # NOTE: `self.conv` is deliberately left unquantized. Its weight is
+        # reshaped with `unsqueeze(1)` below to fit conv1d, which the quantized
+        # linear paths do not expect, and it is only L_cache*dim (6k params per
+        # layer) so there is nothing to gain.
         self.conv = ColumnParallelLinear(
             input_size=self.L_cache,
             output_size=dim,
@@ -62,16 +68,25 @@ class ShortConv(MambaBase, CustomOp):
         # doesn't allow to override it
         self.conv.weight.data = self.conv.weight.data.unsqueeze(1)
 
+        # ai_race fork: `quant_config` was never threaded through to these two
+        # projections, so online quantization silently skipped them. On
+        # LFM2.5-1.2B that left 336 MB of the model's 2.34 GB in bf16 -- a
+        # profile showed 21 bf16 `gemvx` launches per decode step (10 layers x
+        # in_proj/out_proj, plus lm_head) costing 0.77 ms of a 2.22 ms step,
+        # i.e. 35% of decode time running unquantized while --quantization
+        # fp8_per_tensor was in effect.
         self.in_proj = MergedColumnParallelLinear(
             input_size=dim,
             output_sizes=[dim] * 3,
             bias=self.bias,
+            quant_config=quant_config,
             prefix=f"{prefix}.in_proj",
         )
         self.out_proj = RowParallelLinear(
             input_size=dim,
             output_size=dim,
             bias=self.bias,
+            quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
 

@@ -1030,13 +1030,15 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            if num_required_blocks == len(req_blocks):
+            # Backported from vLLM v0.23.0. In v0.22.1 this was an equality
+            # check guarded by `assert num_required_blocks > len(req_blocks)`,
+            # which fires whenever a speculative rejection makes the requirement
+            # shrink below what is already allocated -- killing EngineCore on
+            # the first request with spec decode + prefix caching on a hybrid
+            # model. Upstream replaced both with this `<=` early return.
+            if num_required_blocks <= len(req_blocks):
                 return []
             else:
-                assert num_required_blocks > len(req_blocks), (
-                    "num_required_blocks "
-                    f"{num_required_blocks} < len(req_blocks) {len(req_blocks)}"
-                )
                 prev_block_len = len(req_blocks)
                 blocks_allocated = request_id in self._allocated_block_reqs
                 # Record the last state block

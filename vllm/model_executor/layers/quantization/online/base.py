@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -162,4 +163,42 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 if method is not None
                 else UnquantizedFusedMoEMethod(layer.moe_config)
             )
+
+        # ai_race fork: optionally quantize the LM head.
+        #
+        # ParallelLMHead subclasses VocabParallelEmbedding rather than
+        # LinearBase, so it falls through to UnquantizedEmbeddingMethod and stays
+        # in bf16 even when quant_config is supplied. On LFM2.5-1.2B a decode
+        # profile showed that as one bf16 `gemvx` launch per step, 325 us of a
+        # 2.06 ms step (16%), reading 268 MB at ~92% of the memory roofline.
+        #
+        # A linear method drops in cleanly: VocabParallelEmbedding calls
+        # create_weights(layer, embedding_dim, [num_embeddings_per_partition],
+        # embedding_dim, num_embeddings_padded, ...) -- identical in shape to a
+        # ColumnParallelLinear -- and the logits path calls
+        # `lm_head.quant_method.apply(...)`. The `embedding()` method is only
+        # required when `type(layer) is VocabParallelEmbedding`, which excludes
+        # ParallelLMHead.
+        #
+        # Off by default: this is the most precision-sensitive weight in the
+        # model. Enable with VLLM_QUANT_LM_HEAD=1 and validate with
+        # scripts/logit_compare.py.
+        if envs.VLLM_QUANT_LM_HEAD:
+            # Imported here: vocab_parallel_embedding imports from
+            # quantization.base_config, so a module-level import is circular.
+            from vllm.model_executor.layers.vocab_parallel_embedding import (
+                ParallelLMHead,
+                UnquantizedEmbeddingMethod,
+            )
+
+            if isinstance(layer, ParallelLMHead):
+                if should_ignore_layer(
+                    prefix,
+                    ignore=self.ignored_layers,
+                    fused_mapping=self.packed_modules_mapping,
+                ):
+                    return UnquantizedEmbeddingMethod()
+                method = self._dispatch(self.args.linear, _ONLINE_LINEAR_METHODS, layer)
+                return method if method is not None else UnquantizedEmbeddingMethod()
+
         return None
